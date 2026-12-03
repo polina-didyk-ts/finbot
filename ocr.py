@@ -8,6 +8,21 @@ import anthropic
 import config
 
 
+# claude-sonnet-4-5 was retired on 2026-11-30 (API returns 404); this is its replacement
+OCR_MODEL = "claude-sonnet-5-5"
+
+RECEIPT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "amount": {"type": "string"},
+        "date": {"type": "string"},
+        "currency": {"type": "string"},
+    },
+    "required": ["amount", "date", "currency"],
+    "additionalProperties": False,
+}
+
+
 def _get_media_type(image_path: str) -> str:
     _, ext = os.path.splitext(image_path.lower())
     if ext in {".jpg", ".jpeg"}:
@@ -83,7 +98,7 @@ def extract_receipt_data(image_path: str) -> dict[str, str]:
             }
 
         response = client.messages.create(
-            model="claude-sonnet-4-5",
+            model=OCR_MODEL,
             messages=[
                 {
                     "role": "user",
@@ -93,15 +108,25 @@ def extract_receipt_data(image_path: str) -> dict[str, str]:
                     ],
                 }
             ],
-            max_tokens=200,
+            # thinking tokens count toward max_tokens, so leave room beyond the short JSON
+            max_tokens=4000,
+            output_config={
+                # simple extraction: little thinking needed
+                "effort": "low",
+                # guarantees the text block is valid JSON with these fields
+                "format": {"type": "json_schema", "schema": RECEIPT_SCHEMA},
+            },
         )
 
-        if not response or not hasattr(response, "content"):
-            logging.error("OCR: unexpected Anthropic response format")
-            return {"amount": "", "date": ""}
+        if response.stop_reason == "refusal":
+            logging.error("OCR: model declined the request for image %s", image_path)
+            return {"amount": "", "date": "", "error": "модель відмовилась обробити документ"}
 
-        first_content = response.content[0]
-        raw_text = getattr(first_content, "text", "") or ""
+        # the response may start with a (thinking) block; take the text block
+        raw_text = next((b.text for b in response.content if b.type == "text"), "")
+        if not raw_text:
+            logging.error("OCR: no text in response (stop_reason=%s)", response.stop_reason)
+            return {"amount": "", "date": "", "error": "порожня відповідь моделі"}
         cleaned_text = _clean_json_text(raw_text)
 
         parsed = json.loads(cleaned_text)
